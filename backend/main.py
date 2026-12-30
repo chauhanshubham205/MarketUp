@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
 import yfinance as yf
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -18,7 +21,22 @@ import ai_analyst
 import database
 import scanner
 
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(ENV_PATH)
+
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _get_allowed_origins() -> list[str]:
+    raw = (os.getenv("FRONTEND_URL") or "").strip()
+    if raw:
+        origins = [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
+        if origins:
+            return origins
+    return [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
 
 
 @asynccontextmanager
@@ -34,13 +52,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Allow Vite dev server (localhost and 127.0.0.1)
+# Allow configured FRONTEND_URL origin(s), defaulting to local Vite dev server
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=_get_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],

@@ -1,16 +1,95 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(ENV_PATH)
+
 DB_PATH = Path(__file__).resolve().parent / "swing_scanner.db"
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _get_database_url(db_path: Path = DB_PATH) -> str:
+    """Return normalized PostgreSQL DATABASE_URL when using default DB, else empty string."""
+    # Honor explicit SQLite file paths passed by callers or tests.
+    if db_path != DB_PATH:
+        return ""
+    raw = (os.getenv("DATABASE_URL") or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("postgres://"):
+        return "postgresql://" + raw[len("postgres://") :]
+    if raw.startswith("postgresql+psycopg2://"):
+        return "postgresql://" + raw[len("postgresql+psycopg2://") :]
+    return raw
+
+
+def is_postgres(db_path: Path = DB_PATH) -> bool:
+    return _get_database_url(db_path).startswith("postgresql://")
+
+
+class _DBConnection:
+    """Thin adapter exposing a uniform execute()/insert_returning_id() API for SQLite and PostgreSQL."""
+
+    def __init__(self, raw_conn: Any, *, pg: bool, cursor_factory: Any = None) -> None:
+        self._raw = raw_conn
+        self.is_postgres = pg
+        self._cursor_factory = cursor_factory
+        self._cursors: list[Any] = []
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        if self.is_postgres:
+            adapted = sql.replace("?", "%s")
+            cur = self._raw.cursor(cursor_factory=self._cursor_factory)
+            self._cursors.append(cur)
+            if params:
+                cur.execute(adapted, params)
+            else:
+                cur.execute(adapted)
+            return cur
+        return self._raw.execute(sql, params)
+
+    def insert_returning_id(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        if self.is_postgres:
+            cur = self.execute(f"{sql.rstrip().rstrip(';')} RETURNING id", params)
+            row = cur.fetchone()
+            return int(row["id"])
+        cur = self.execute(sql, params)
+        return int(cur.lastrowid)
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        for cur in self._cursors:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        self._cursors.clear()
+        self._raw.close()
+
+
+def _normalize_row(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    for key, value in data.items():
+        if isinstance(value, (date, datetime)):
+            data[key] = value.isoformat()
+    return data
+
 
 CREATE_PAPER_TRADES_SQL = """
 CREATE TABLE IF NOT EXISTS paper_trades (
@@ -25,6 +104,23 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     created_at DATE NOT NULL,
     closed_at DATE,
     pnl_percent REAL,
+    ai_reason TEXT NOT NULL DEFAULT ''
+);
+"""
+
+CREATE_PAPER_TRADES_PG_SQL = """
+CREATE TABLE IF NOT EXISTS paper_trades (
+    id SERIAL PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    strategy_name TEXT NOT NULL,
+    call_type TEXT NOT NULL CHECK (call_type IN ('BUY', 'WATCH')),
+    entry_price DOUBLE PRECISION NOT NULL CHECK (entry_price > 0),
+    stop_loss DOUBLE PRECISION NOT NULL CHECK (stop_loss > 0),
+    target_price DOUBLE PRECISION NOT NULL CHECK (target_price > 0),
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'WIN', 'LOSS', 'EXPIRED')),
+    created_at DATE NOT NULL,
+    closed_at DATE,
+    pnl_percent DOUBLE PRECISION,
     ai_reason TEXT NOT NULL DEFAULT ''
 );
 """
@@ -91,6 +187,35 @@ CREATE TABLE IF NOT EXISTS signals (
 );
 """
 
+CREATE_SIGNALS_PG_SQL = """
+CREATE TABLE IF NOT EXISTS signals (
+    id SERIAL PRIMARY KEY,
+    run_id TEXT,
+    ticker TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    sector TEXT NOT NULL DEFAULT '',
+    strategy_id TEXT NOT NULL DEFAULT 'strategy_a',
+    strategy_name TEXT NOT NULL DEFAULT 'Support Bounce',
+    as_of_date TEXT NOT NULL,
+    call TEXT NOT NULL CHECK (call IN ('BUY', 'WATCH', 'SKIP')),
+    entry_zone TEXT NOT NULL,
+    entry_price DOUBLE PRECISION NOT NULL,
+    stop_loss DOUBLE PRECISION NOT NULL,
+    target DOUBLE PRECISION NOT NULL,
+    current_price DOUBLE PRECISION,
+    risk_reward DOUBLE PRECISION,
+    confidence INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    volume_ratio DOUBLE PRECISION,
+    rsi_curr DOUBLE PRECISION,
+    news_headlines_json TEXT NOT NULL DEFAULT '[]',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    swing_explanation TEXT,
+    analyzed_at TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT ''
+);
+"""
+
 CREATE_CANDIDATE_EXPLANATIONS_SQL = """
 CREATE TABLE IF NOT EXISTS candidate_explanations (
     cache_key TEXT PRIMARY KEY,
@@ -104,8 +229,19 @@ CREATE TABLE IF NOT EXISTS candidate_explanations (
 """
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
-    cols = {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+def _ensure_column(conn: _DBConnection, table: str, column: str, definition: str) -> None:
+    if conn.is_postgres:
+        rows = conn.execute(
+            """
+            SELECT column_name AS name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = ?
+            """,
+            (table,),
+        ).fetchall()
+    else:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    cols = {str(row["name"]) for row in rows}
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
@@ -119,7 +255,7 @@ def _parse_json_or_none(raw: str | None) -> Any:
         return None
 
 
-def _migrate_existing_scan_cache(conn: sqlite3.Connection) -> None:
+def _migrate_existing_scan_cache(conn: _DBConnection) -> None:
     row = conn.execute(
         "SELECT scanned_at, payload_json, run_id, strategy_id, stage FROM scan_cache WHERE id = 1"
     ).fetchone()
@@ -172,7 +308,7 @@ def _migrate_existing_scan_cache(conn: sqlite3.Connection) -> None:
         )
 
 
-def _migrate_existing_ai_signals_cache(conn: sqlite3.Connection) -> None:
+def _migrate_existing_ai_signals_cache(conn: _DBConnection) -> None:
     row = conn.execute("SELECT analyzed_at, payload_json FROM ai_signals_cache WHERE id = 1").fetchone()
     if row is None:
         return
@@ -213,7 +349,7 @@ def _migrate_existing_ai_signals_cache(conn: sqlite3.Connection) -> None:
             expl_json = json.dumps(expl_obj) if isinstance(expl_obj, dict) else None
             metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
             headlines = sig.get("news_headlines") if isinstance(sig.get("news_headlines"), list) else []
-            cursor = conn.execute(
+            sig_id = conn.insert_returning_id(
                 """
                 INSERT INTO signals (
                     run_id, ticker, name, sector, strategy_id, strategy_name, as_of_date,
@@ -249,7 +385,6 @@ def _migrate_existing_ai_signals_cache(conn: sqlite3.Connection) -> None:
                     model,
                 ),
             )
-            sig_id = int(cursor.lastrowid)
             if sig.get("id") != sig_id:
                 sig["id"] = sig_id
                 cache_dirty = True
@@ -271,9 +406,25 @@ def _migrate_existing_ai_signals_cache(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def get_connection(db_path: Path = DB_PATH) -> Generator[sqlite3.Connection, None, None]:
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    conn.row_factory = sqlite3.Row
+def get_connection(db_path: Path = DB_PATH) -> Generator[_DBConnection, None, None]:
+    database_url = _get_database_url(db_path)
+    if database_url.startswith("postgresql://"):
+        try:
+            import psycopg2
+            from psycopg2.extras import RealDictCursor
+        except ImportError as exc:
+            raise RuntimeError(
+                "DATABASE_URL is set for PostgreSQL, but psycopg2-binary is not installed. "
+                "Install it with: pip install psycopg2-binary"
+            ) from exc
+
+        raw_conn = psycopg2.connect(database_url, connect_timeout=10)
+        conn = _DBConnection(raw_conn, pg=True, cursor_factory=RealDictCursor)
+    else:
+        raw_conn = sqlite3.connect(str(db_path), timeout=10.0)
+        raw_conn.row_factory = sqlite3.Row
+        conn = _DBConnection(raw_conn, pg=False)
+
     try:
         yield conn
         conn.commit()
@@ -286,12 +437,20 @@ def get_connection(db_path: Path = DB_PATH) -> Generator[sqlite3.Connection, Non
 
 def init_db(db_path: Path = DB_PATH) -> None:
     with get_connection(db_path) as conn:
-        conn.execute(CREATE_PAPER_TRADES_SQL)
-        conn.execute(CREATE_SCAN_CACHE_SQL)
-        conn.execute(CREATE_AI_SIGNALS_CACHE_SQL)
-        conn.execute(CREATE_SCAN_RUNS_SQL)
-        conn.execute(CREATE_SIGNALS_SQL)
-        conn.execute(CREATE_CANDIDATE_EXPLANATIONS_SQL)
+        if conn.is_postgres:
+            conn.execute(CREATE_PAPER_TRADES_PG_SQL)
+            conn.execute(CREATE_SCAN_CACHE_SQL)
+            conn.execute(CREATE_AI_SIGNALS_CACHE_SQL)
+            conn.execute(CREATE_SCAN_RUNS_SQL)
+            conn.execute(CREATE_SIGNALS_PG_SQL)
+            conn.execute(CREATE_CANDIDATE_EXPLANATIONS_SQL)
+        else:
+            conn.execute(CREATE_PAPER_TRADES_SQL)
+            conn.execute(CREATE_SCAN_CACHE_SQL)
+            conn.execute(CREATE_AI_SIGNALS_CACHE_SQL)
+            conn.execute(CREATE_SCAN_RUNS_SQL)
+            conn.execute(CREATE_SIGNALS_SQL)
+            conn.execute(CREATE_CANDIDATE_EXPLANATIONS_SQL)
 
         # Safe additive schema migrations (never touches paper_trades data)
         _ensure_column(conn, "scan_cache", "run_id", "TEXT")
@@ -390,7 +549,7 @@ def load_scan_run(run_id: str, db_path: Path = DB_PATH) -> dict[str, Any] | None
         row = conn.execute("SELECT * FROM scan_runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             return None
-        data = dict(row)
+        data = _normalize_row(row)
         data["payload"] = _parse_json_or_none(row["payload_json"])
         data["ai_payload"] = _parse_json_or_none(row["ai_payload_json"])
         return data
@@ -521,7 +680,7 @@ def save_signals_batch(
             metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
             item_strategy_id = str(item.get("strategy_id") or strategy_id)
 
-            cursor = conn.execute(
+            sig_id = conn.insert_returning_id(
                 """
                 INSERT INTO signals (
                     run_id, ticker, name, sector, strategy_id, strategy_name, as_of_date,
@@ -557,7 +716,7 @@ def save_signals_batch(
                     model,
                 ),
             )
-            item["id"] = int(cursor.lastrowid)
+            item["id"] = sig_id
             item["strategy_id"] = item_strategy_id
             if run_id is not None:
                 item["run_id"] = run_id
@@ -565,8 +724,8 @@ def save_signals_batch(
     return persisted
 
 
-def _signal_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    data = dict(row)
+def _signal_row_to_dict(row: Any) -> dict[str, Any]:
+    data = _normalize_row(row)
     data["news_headlines"] = _parse_json_or_none(data.pop("news_headlines_json", "[]")) or []
     data["metrics"] = _parse_json_or_none(data.pop("metrics_json", "{}")) or {}
     data["swing_explanation"] = _parse_json_or_none(data.get("swing_explanation"))
@@ -703,8 +862,8 @@ def save_candidate_explanation(
         )
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return dict(row)
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    return _normalize_row(row)
 
 
 def insert_trade(
@@ -720,7 +879,7 @@ def insert_trade(
     db_path: Path = DB_PATH,
 ) -> dict[str, Any]:
     with get_connection(db_path) as conn:
-        cursor = conn.execute(
+        trade_id = conn.insert_returning_id(
             """
             INSERT INTO paper_trades (
                 ticker,
@@ -748,7 +907,6 @@ def insert_trade(
                 ai_reason,
             ),
         )
-        trade_id = cursor.lastrowid
         row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
         return _row_to_dict(row)
 
